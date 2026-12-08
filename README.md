@@ -454,6 +454,26 @@ log_rig.sh (TX2)
   → analyze_motion.py / rerun_multicam.py
 ```
 
+### 3.4 Live VIO (slam-rs)
+
+The four cameras and the IMU into slam-rs as they are captured, a pose out for every set it
+tracks. The VIO is `slamrs-lc live` from the **slamrs-vio** repository - the slam-rs work
+moved there on 2026-12-08 - a host binary, put on the board by that repository's
+`scripts/deploy_tx2.sh`. The capture node and the IMU node send it frames and samples over a
+socket (their `vio_link` parameter), not over DDS.
+
+```bash
+# on the TX2, from $BEVDIR, the rig at rest
+MOTION_SECONDS=60 ./scripts/vio_rig.sh                          # poses under $SLAMRS_VIO_DIR/out/
+LOG=1 MOTION_SECONDS=60 LOG_LABEL=walk1 ./scripts/vio_rig.sh    # and the raw log of the same run
+```
+
+While the rig lies still the VIO waits, and starts when the rig is moved; from a rig that is
+already moving it does not start. So far it has run on the bench only: 20 sets/s in and
+tracked, a pose 27-35 ms (median) after its set. Nobody has carried the rig with it yet. The
+start, the options and where the output goes are in the header of
+[scripts/vio_rig.sh](scripts/vio_rig.sh).
+
 ## 4. Calibration
 
 | stage | output | how |

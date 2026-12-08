@@ -103,6 +103,9 @@ See [docs/extrinsic_calibration.md](../docs/extrinsic_calibration.md) for the fu
 | [vo/compare_modes.py](vo/compare_modes.py) | dev | A/B VO replays of one bag: `Track()` cost from the `_timing.csv` (`TIMING=1`), continuity, SE(3) shape difference against a reference, and scale against a slam-rs run. Include a same-config repeat - replays are not reproducible |
 | [vo/verify_fig_primaries.sh](vo/verify_fig_primaries.sh) | dev | **does cuVSLAM actually track all 8 virtual cameras?** Runs the library's own frustum-graph selection on our topology - no GPU, no images, ~1 s. Also prints which primaries `performance` / `moderate` would keep (one per pair: 0 1 2 5). cuVSLAM declares camera 0 a depth camera on every Multicamera run and silently drops its stereo partner; on a ring of disjoint pairs that is one camera lost in every run. Needs patch/cuvslam/0003 |
 | [vo/audit_frames.py](vo/audit_frames.py) | dev | **did every frame get tracked?** Closes a ledger between a camera bag and a replay's `/cuvslam/odometry`: an upper bound computed from the bag alone (nearest partner per cam1 frame vs the skew gate), against the poses actually published. Reports duplicates and splits losses into startup / shutdown / **mid-run** - only mid-run is a real loss |
+| [vio_rig.sh](vio_rig.sh) | TX2 | **the live VIO**: starts `slamrs-lc live` (from the slamrs-vio repository) on the host, then the IMU and capture nodes with `vio_link` set, so frames and samples reach it over a socket. `LOG=1` records the same run through `log_rig.sh`. See README §3.4 |
+| [rig_preflight.sh](rig_preflight.sh) | TX2 | sourced by `log_rig.sh` and `vio_rig.sh`: refuses unless `trigger_mode=1`, the generator runs and is `active_low`; measures `EXPOSURE_US` and `TRIGGER_FPS`; restarts `nvargus-daemon` |
+| [vio_capture.sh](vio_capture.sh) | TX2 (container) | what the `viocap` service runs: the capture node with `vio_link`, nothing on disk |
 | `docker compose run --rm logonly` | TX2 | **raw 4-camera image log, no ROS/DDS in the path.** Prefer [log_rig.sh](log_rig.sh) for cameras+IMU+range. See README §3.2 for rates |
 | [docker_publish.sh](docker_publish.sh) | TX2 | push `cuvslam-foxy:tx2` to Docker Hub as `wtlove876/cuvslam-foxy:tx2` plus a dated tag |
 | [port/check_log_sets.py](port/check_log_sets.py) | dev | set completeness + IMU/range health for a raw log — see README §3.3 |
@@ -220,6 +223,13 @@ plane wanders (h 2.1–2.9 m across the t = 45–47 s window, against the 1.36 m
 elsewhere).
 
 ## slamrs/ — slam-rs (Rust Basalt sqrt VIO) on raw logs
+
+**Moved on 2026-12-08.** The slam-rs work - `rust/slamrs-lc`, `scripts/slamrs/`,
+`config/slamrs/`, its OpenSpec changes and the pinned core - continues in its own repository,
+**slamrs-vio**, with the history of these files, and has the live VIO there. What is in this
+repository is the state at the split and is not developed further here; this section is
+kept as the record of what was measured up to then. The rig's side of the live VIO stays
+here: [vio_rig.sh](vio_rig.sh).
 
 [slam-rs](https://github.com/rerun-io/examples-monorepo/tree/main/packages/slam-rs) runs any
 number of cameras **with** the IMU and needs no camera overlap, which cuVSLAM's multicam mode
