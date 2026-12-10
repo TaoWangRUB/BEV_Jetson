@@ -220,7 +220,28 @@ services:
       WRITE_QUEUE_DEPTH: ${WRITE_QUEUE_DEPTH:-64}
       DRAIN_MAX: ${DRAIN_MAX:-120}
       IMAGE_LOG_DIRECT: ${IMAGE_LOG_DIRECT:-false}
+      # Where `slamrs-lc live` listens, when the run is ALSO tracked live (scripts/vio_rig.sh
+      # with LOG=1). Empty = a plain recording, as before.
+      VIO_LINK: ${VIO_LINK:-}
     command: bash -lc "scripts/log_raw.sh"
+
+  # THE CAMERAS INTO THE LIVE VIO, nothing on disk: the capture node with vio_link set, so
+  # every frame is halved and sent over a socket to `slamrs-lc live` on the host. No DDS for
+  # the images, for the reason `logonly` has none. Driven by scripts/vio_rig.sh, which starts
+  # the VIO and the IMU first.
+  viocap:
+    <<: *bev
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+      EXPOSURE_US: ${EXPOSURE_US:?set EXPOSURE_US to the measured trigger pulse width in us}
+      VIO_LINK: ${VIO_LINK:-tcp:127.0.0.1:47800}
+      MOTION_SECONDS: ${MOTION_SECONDS:-}
+      PUBLISH_EVERY_N: ${PUBLISH_EVERY_N:-1}
+      AE_LOCK: ${AE_LOCK:-auto}
+      AE_GAIN: ${AE_GAIN:-16.0}
+      AE_DGAIN: ${AE_DGAIN:-1.0}
+    command: bash -lc "scripts/vio_capture.sh"
 
   # Section 5 motion test: capture + VO + recorder in ONE container, on purpose.
   #
@@ -314,6 +335,8 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: all
+      # Where `slamrs-lc live` listens, when the samples are ALSO sent to the live VIO.
+      VIO_LINK: ${VIO_LINK:-}
     command:
       - bash
       - -lc
@@ -324,9 +347,31 @@ services:
         # than rely on every caller remembering to write 200.0.
         RATE="${IMU_RATE:-200}"
         case "$$RATE" in *.*) ;; *) RATE="$$RATE.0" ;; esac
+        LINK=()
+        [ -n "$$VIO_LINK" ] && LINK=(-p vio_link:="\"$$VIO_LINK\"")
         ros2 run bev_imu imu_node --ros-args \
           -p csv:=${IMU_CSV:-/logs/imu0.csv} \
-          -p rate:="$$RATE"
+          -p rate:="$$RATE" "$${LINK[@]}"
+
+  # THE IMU INTO THE LIVE VIO, nothing on disk: the same node with vio_link set and no CSV.
+  # Its own container for the reason `imulog` has one (root, privileged, SCHED_FIFO).
+  # Driven by scripts/vio_rig.sh.
+  vioimu:
+    <<: *bev
+    user: root
+    privileged: true
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+      VIO_LINK: ${VIO_LINK:-tcp:127.0.0.1:47800}
+    command:
+      - bash
+      - -lc
+      - |
+        RATE="${IMU_RATE:-200}"
+        case "$$RATE" in *.*) ;; *) RATE="$$RATE.0" ;; esac
+        ros2 run bev_imu imu_node --ros-args \
+          -p rate:="$$RATE" -p vio_link:="\"$$VIO_LINK\""
 
   # Garmin LIDAR-Lite -> range0.csv, alongside imu0.csv. Mirrors `imulog`.
   #

@@ -30,9 +30,14 @@
 // Needs root: /dev/spidev1.0 and /dev/gpiochip* are root-only, the device cgroup must
 // allow them (compose runs this service privileged), and SCHED_FIFO needs CAP_SYS_NICE.
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -53,7 +58,77 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 
+#include <bev_camera/slamrs_link.hpp>
+
 namespace {
+
+// CSV rows on their way from the sample loop to the thread that writes them. One producer,
+// one consumer, no lock and no system call: the sample loop runs SCHED_FIFO and must never
+// wait for a thread that does not, least of all for one that is inside a disk write.
+class RowRing {
+ public:
+  static constexpr size_t kRows = 8192;   // 40 s at 200 Hz: longer than any disk stall seen
+  static constexpr size_t kLen = 192;
+
+  bool push(const char* row, size_t len) {
+    const size_t h = head_.load(std::memory_order_relaxed);
+    const size_t next = (h + 1) % kRows;
+    if (next == tail_.load(std::memory_order_acquire) || len > kLen) return false;
+    std::memcpy(rows_[h].data(), row, len);
+    lens_[h] = static_cast<uint16_t>(len);
+    head_.store(next, std::memory_order_release);
+    return true;
+  }
+
+  bool pop(std::string* out) {
+    const size_t t = tail_.load(std::memory_order_relaxed);
+    if (t == head_.load(std::memory_order_acquire)) return false;
+    out->assign(rows_[t].data(), lens_[t]);
+    tail_.store((t + 1) % kRows, std::memory_order_release);
+    return true;
+  }
+
+ private:
+  std::vector<std::array<char, kLen>> rows_ = std::vector<std::array<char, kLen>>(kRows);
+  std::vector<uint16_t> lens_ = std::vector<uint16_t>(kRows);
+  std::atomic<size_t> head_{0}, tail_{0};
+};
+
+// The CSV file and the thread that writes it. Rows are pushed whole by the sample loop and
+// written whole here, flushed as they come: a run that ends in SIGKILL must not leave a
+// truncated last line (measured on imglog_vio1_20260903_103102, one 8-field row).
+class CsvWriter {
+ public:
+  explicit CsvWriter(std::unique_ptr<std::ofstream> f)
+      : f_(std::move(f)), thread_([this] { loop(); }) {}
+  ~CsvWriter() {
+    stop_ = true;
+    thread_.join();       // writes what is still queued
+    f_->close();
+  }
+  bool push(const char* row, size_t len) { return rows_.push(row, len); }
+
+ private:
+  void loop() {
+    std::string row;
+    for (;;) {
+      const bool stopping = stop_.load();
+      bool any = false;
+      while (rows_.pop(&row)) {
+        *f_ << row;
+        any = true;
+      }
+      if (any) f_->flush();
+      if (stopping) return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  std::unique_ptr<std::ofstream> f_;
+  RowRing rows_;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;    // last: it starts when everything above exists
+};
 
 // ---- MPU-9250 registers ---------------------------------------------------
 constexpr uint8_t SMPLRT_DIV = 0x19, CONFIG = 0x1A, GYRO_CONFIG = 0x1B;
@@ -322,6 +397,26 @@ class ImuNode : public rclcpp::Node {
     // SCHED_FIFO halves the wake-latency tail (p99 122.7 -> 75.4 us) and barely moves the
     // median. 0 disables.
     rt_priority_ = declare_parameter<int>("rt_priority", 80);
+    // SAMPLES TO THE LIVE VIO, over a socket: where `slamrs-lc live` listens
+    // (tcp:127.0.0.1:47800, unix:/path, unix:@name). Empty = off. Raw samples with the
+    // stamp taken here; the VIO applies the camera-IMU offset and the rest correction, as
+    // its replay does to imu0.csv. The loop hands each sample to a sender thread and never
+    // waits on the socket. Created here, before run() makes the loop SCHED_FIFO, so that
+    // thread does not inherit the class.
+    vio_link_ = declare_parameter<std::string>("vio_link", "");
+    if (!vio_link_.empty()) {
+      slamrs_link::Options o;
+      o.endpoint = vio_link_;
+      o.name = "imu";
+      o.clock = "monotonic";
+      // Two seconds. A VIO that connects late still gets the rest window it starts from.
+      o.max_queue = static_cast<size_t>(std::max(1.0, 2.0 * rate_hz_));
+      link_ = std::make_unique<slamrs_link::Sender>(o);
+      if (!link_->valid())
+        throw std::runtime_error("vio_link '" + vio_link_ +
+                                 "': expected tcp:HOST:PORT, unix:/PATH or unix:@NAME");
+      RCLCPP_INFO(get_logger(), "samples go to the VIO at %s", vio_link_.c_str());
+    }
 
     // RELIABLE, deep queue — not the usual SensorDataQoS. IMU samples are 60 bytes at
     // 200 Hz, so reliability is nearly free, and a recorder that misses samples is worse
@@ -342,13 +437,16 @@ class ImuNode : public rclcpp::Node {
                                              accel_dlpf_, active_low_);
     EdgeSource src(gpio_, /*falling=*/!active_low_);
     log_provenance(who, actual_rate, src);
-    std::unique_ptr<std::ofstream> csv = open_csv(actual_rate, src);
+    // The CSV is written by its own thread - see the note at the row below. Started before
+    // set_realtime(), so it stays an ordinary thread.
+    std::unique_ptr<CsvWriter> csv;
+    if (auto f = open_csv(actual_rate, src)) csv = std::make_unique<CsvWriter>(std::move(f));
     set_realtime();
 
     sensor_msgs::msg::Imu msg;
     msg.header.frame_id = frame_id_;
     msg.orientation_covariance[0] = -1.0;      // this IMU reports no orientation
-    int64_t published = 0, dropped = 0, late = 0, clipped = 0;
+    int64_t published = 0, dropped = 0, late = 0, clipped = 0, csv_lost = 0;
 
     while (rclcpp::ok()) {
       int64_t t_ns = 0;
@@ -371,23 +469,55 @@ class ImuNode : public rclcpp::Node {
       msg.angular_velocity.z = s.gz;
       pub_->publish(msg);
 
-      // FLUSH EVERY ROW. Same lesson as bev_range: without it, a SIGKILL (or any end that
-      // skips the destructor) leaves a truncated last line — measured on
-      // imglog_vio1_20260903_103102 as one 8-field row at the end of an otherwise clean
-      // 200 Hz stream. 60 bytes at 200 Hz is ~12 KB/s; the flush is free next to the SPI
-      // transfer that produced the sample.
-      if (csv) {
-        *csv << t_ns << ',' << s.ax << ',' << s.ay << ',' << s.az << ','
-             << s.gx << ',' << s.gy << ',' << s.gz << ',' << s.temp_c << ','
-             << published << '\n' << std::flush;
+      if (link_) {
+        const double acc[3] = {s.ax, s.ay, s.az}, gyr[3] = {s.gx, s.gy, s.gz};
+        link_->imu(t_ns, acc, gyr);
       }
 
-      if (++published % static_cast<int64_t>(actual_rate * 10) == 0)
+      // FORMAT HERE, WRITE ON ANOTHER THREAD - the lesson argus_capture_node learned on
+      // 2026-09-03 and this loop had not. "The flush is free next to the SPI transfer" was
+      // wrong: it is a write() to ext4, and about every 5 s one blocks this loop for
+      // ~100 ms. Twenty samples are then never taken. (5 s is the journal's default commit
+      // interval, data=ordered; that it is the commit the write waits for fits the grid and
+      // was not traced.)
+      //
+      // Measured on the walk logs, steps between samples of more than 20 ms:
+      //   run1 10, run4 7, run5 10, run6 8 - each 80-109 ms long, each run on its own fixed
+      //   phase of a 5 s grid (run6: 0.32 s, eight times), and no gap in `seq`: the samples
+      //   were not lost on the way to the file, the loop never read them.
+      // A VIO integrates across such a hole blind, and a camera set inside one cannot be
+      // tracked at all (slam-rs leaves 12 of run6's 1758 untracked for exactly this).
+      //
+      // That the write is the cause was checked on the rig on 2026-12-08, this node against
+      // the one before it, alternating, under log_rig.sh (85 s of IMU around 40 s of image
+      // logging): 7 and 3 holes before (the longest 103 ms), 0 and 0 after (longest step
+      // between two samples 9.0 ms).
+      //
+      // The row's text is what the stream produced before (std::fixed, precision 9).
+      if (csv) {
+        char row[RowRing::kLen];
+        const int len = snprintf(row, sizeof row, "%ld,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%ld\n",
+                                 static_cast<long>(t_ns), s.ax, s.ay, s.az, s.gx, s.gy, s.gz,
+                                 static_cast<double>(s.temp_c), static_cast<long>(published));
+        if (len <= 0 || !csv->push(row, static_cast<size_t>(len))) ++csv_lost;
+      }
+
+      if (++published % static_cast<int64_t>(actual_rate * 10) == 0) {
+        std::string more;
+        if (csv_lost)
+          more += ", " + std::to_string(csv_lost) + " rows NOT WRITTEN (the csv writer fell "
+                  "40 s behind)";
+        if (link_) {
+          const slamrs_link::Stats st = link_->stats();
+          more += std::string("; vio link ") + (st.connected ? "up" : "DOWN") + ", sent " +
+                  std::to_string(st.sent) + ", dropped " + std::to_string(st.dropped);
+        }
         RCLCPP_INFO(get_logger(), "%ld samples, %ld dropped (edge seen late), %ld late reads, "
-                    "%ld clipped", published, dropped, late, clipped);
+                    "%ld clipped%s", published, dropped, late, clipped, more.c_str());
+      }
     }
 
-    if (csv) csv->close();
+    csv.reset();          // writes what is still queued, then closes the file
     mpu.standby();
     RCLCPP_INFO(get_logger(), "stopped: %ld samples, %ld dropped", published, dropped);
   }
@@ -441,7 +571,8 @@ class ImuNode : public rclcpp::Node {
     return f;
   }
 
-  std::string spidev_, frame_id_, csv_path_;
+  std::string spidev_, frame_id_, csv_path_, vio_link_;
+  std::unique_ptr<slamrs_link::Sender> link_;
   int burst_speed_, gpio_, gyro_fs_, accel_fs_, gyro_dlpf_, accel_dlpf_, rt_priority_;
   double rate_hz_;
   bool active_low_;

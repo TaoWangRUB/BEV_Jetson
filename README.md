@@ -11,8 +11,13 @@ board**. Offline bag → VO resim runs on the **host** (x86_64 / CUDA 12.x) so l
 OOM the TX2.
 
 **Status.** VO runs end to end: four cameras → eight virtual pinholes → `cuvslam::Odometry` in
-`Multicamera` mode (~11–16 Hz on replay). Intrinsics and rig extrinsics are calibrated. Current
-work is diagnostic visualization (Rerun) and absolute scale.
+`Multicamera` mode (~11–16 Hz on replay). Intrinsics and rig extrinsics are calibrated. The VIO
+is slam-rs, developed in its own repository (slamrs-vio) since 2026-12-08: on the rig it tracks
+99–100 % of the 20 camera sets a second, a pose 27–35 ms after its set, so far standing on the
+bench ([3.4](#34-live-vio-slam-rs)). On the same frames it ends a walk much closer to its start
+than cuVSLAM:
+
+![slam-rs + loop closure vs cuVSLAM SLAM](docs/slamrs_vs_cuvslam.png)
 
 ### Two Docker environments
 
@@ -453,6 +458,26 @@ log_rig.sh (TX2)
   → replay_host.sh          # host cuVSLAM      (SLAM=1 ... 0.4  for loop closure)
   → analyze_motion.py / rerun_multicam.py
 ```
+
+### 3.4 Live VIO (slam-rs)
+
+The four cameras and the IMU into slam-rs as they are captured, a pose out for every set it
+tracks. The VIO is `slamrs-lc live` from the **slamrs-vio** repository - the slam-rs work
+moved there on 2026-12-08 - a host binary, put on the board by that repository's
+`scripts/deploy_tx2.sh`. The capture node and the IMU node send it frames and samples over a
+socket (their `vio_link` parameter), not over DDS.
+
+```bash
+# on the TX2, from $BEVDIR, the rig at rest
+MOTION_SECONDS=60 ./scripts/vio_rig.sh                          # poses under $SLAMRS_VIO_DIR/out/
+LOG=1 MOTION_SECONDS=60 LOG_LABEL=walk1 ./scripts/vio_rig.sh    # and the raw log of the same run
+```
+
+While the rig lies still the VIO waits, and starts when the rig is moved; from a rig that is
+already moving it does not start. So far it has run on the bench only: 20 sets/s in and
+tracked, a pose 27-35 ms (median) after its set. Nobody has carried the rig with it yet. The
+start, the options and where the output goes are in the header of
+[scripts/vio_rig.sh](scripts/vio_rig.sh).
 
 ## 4. Calibration
 
