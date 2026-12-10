@@ -11,8 +11,13 @@ board**. Offline bag → VO resim runs on the **host** (x86_64 / CUDA 12.x) so l
 OOM the TX2.
 
 **Status.** VO runs end to end: four cameras → eight virtual pinholes → `cuvslam::Odometry` in
-`Multicamera` mode (~11–16 Hz on replay). Intrinsics and rig extrinsics are calibrated. Current
-work is diagnostic visualization (Rerun) and absolute scale.
+`Multicamera` mode (~11–16 Hz on replay). Intrinsics and rig extrinsics are calibrated. The VIO
+is slam-rs, developed in its own repository (slamrs-vio) since 2026-12-08: on the rig it tracks
+99–100 % of the 20 camera sets a second, a pose 27–35 ms after its set, so far standing on the
+bench ([3.4](#34-live-vio-slam-rs)). On the same frames it ends a walk much closer to its start
+than cuVSLAM:
+
+![slam-rs + loop closure vs cuVSLAM SLAM](docs/slamrs_vs_cuvslam.png)
 
 ### Two Docker environments
 
