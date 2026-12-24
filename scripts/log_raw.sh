@@ -222,6 +222,12 @@ echo "recording ${SECS}s at ${EFF_FPS} fps -> $DIRS"
 # capture failure rather than a typo.
 _ae_g=$(awk -v v="${AE_GAIN:-16.0}"  'BEGIN{printf "%.3f", v}')
 _ae_d=$(awk -v v="${AE_DGAIN:-1.0}" 'BEGIN{printf "%.3f", v}')
+# VIO_LINK: also send every logged frame, halved, to the live VIO listening there
+# (scripts/vio_rig.sh with LOG=1). An array, added whole at the END of the continuation
+# below - see the warning above about what a line in the middle of it would do. The inner
+# quotes force a string: tcp:127.0.0.1:47800 is not something to leave to a YAML parser.
+LINK_ARGS=()
+[ -n "${VIO_LINK:-}" ] && LINK_ARGS=(-p vio_link:="\"${VIO_LINK}\"")
 ros2 run bev_camera argus_capture_node --ros-args \
   -p width:=1456 -p height:=1088 -p fps:=30 \
   -p ae_lock:="\"${AE_LOCK:-auto}\"" \
@@ -230,7 +236,8 @@ ros2 run bev_camera argus_capture_node --ros-args \
   -p publish_every_n:="$EVERY_N" -p exposure_us:="$EXPOSURE_US" \
   -p write_queue_depth:="${WRITE_QUEUE_DEPTH:-64}" \
   -p image_log_direct:="\"${IMAGE_LOG_DIRECT:-false}\"" \
-  -p image_log_dir:="$DIRS" -p frame_log_dir:="${BASES[0]}/imglog_${LABEL}_${STAMP}" &
+  -p image_log_dir:="$DIRS" -p frame_log_dir:="${BASES[0]}/imglog_${LABEL}_${STAMP}" \
+  "${LINK_ARGS[@]}" &
 CAP=$!
 
 # LET THE WRITE QUEUES DRAIN BEFORE KILLING ANYTHING.

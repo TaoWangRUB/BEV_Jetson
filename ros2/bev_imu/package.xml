@@ -11,6 +11,8 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
+  <!-- Header-only: bev_camera/slamrs_link.hpp, the sender for the live VIO link. -->
+  <depend>bev_camera</depend>
 
   <export>
     <build_type>ament_cmake</build_type>

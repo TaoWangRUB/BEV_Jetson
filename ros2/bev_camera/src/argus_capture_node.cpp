@@ -52,6 +52,7 @@
 
 #include <bev_camera/msg/frame_meta.hpp>
 #include <bev_camera/argus_timing.hpp>
+#include <bev_camera/slamrs_link.hpp>
 
 #include <Argus/Argus.h>
 #include <EGLStream/ArgusCaptureMetadata.h>
@@ -104,9 +105,10 @@ class ArgusCaptureNode : public rclcpp::Node {
     // A set whose frames span more than this is not a set. cuVSLAM's Multicamera gate
     // is 1 ms; the triggered rig measures 1 us, so anything near the limit is a fault.
     max_skew_us_ = declare_parameter<int>("max_skew_us", 1000);
-    // How long to let the rig settle before the IMAGE LOG starts (ms). Applies only when
-    // image_log_dir is set, so the DDS/VO path is unaffected. 0 disables it and restores the
-    // old behaviour of logging from the very first frame. See the gate in capture_loop().
+    // How long to let the rig settle before the IMAGE LOG starts (ms), and before frames go
+    // to the VIO LINK. Applies only when image_log_dir or vio_link is set, so the DDS/VO path
+    // is unaffected. 0 disables it and restores the old behaviour of logging from the very
+    // first frame. See the gate in capture_loop().
     log_warmup_ms_ = declare_parameter<int>("log_warmup_ms", 500);
     // Empty (default) = resolve from sysfs. Set it only to override a resolution you
     // have already checked by hand — it bypasses the port mapping entirely.
@@ -168,6 +170,21 @@ class ArgusCaptureNode : public rclcpp::Node {
     // 139. So: direct where a fast device is behind it, buffered where there is not.
     //   image_log_direct:="true,true,false,false"   (eMMC, eMMC, SD, RAM)
     image_log_direct_ = declare_parameter<std::string>("image_log_direct", "false");
+    // FRAMES TO THE LIVE VIO, over a socket, not over DDS - for the reason image_log_dir
+    // exists: four cameras of images do not survive a trip through DDS on this board.
+    //
+    // Set to where `slamrs-lc live` listens (tcp:127.0.0.1:47800, unix:/path, unix:@name)
+    // and every frame that would have been published is halved here, on the capture thread,
+    // straight from the mapped buffer, and handed to a sender thread. Halved because that
+    // is the resolution the VIO runs at and a quarter of the bytes to move; halved HERE
+    // with the replay's own arithmetic, so a live run and a replay of its log see the same
+    // pixels. The capture thread never waits on the socket: a VIO that is slow, restarting
+    // or absent costs frames on the link, which the sender counts, and nothing else.
+    //
+    // Image messages are NOT published while this is set (the VIO is the consumer; frame
+    // metadata still is). The image log is independent: set both and the run is recorded
+    // while it is tracked, which is how a live result is checked against a replay.
+    vio_link_ = declare_parameter<std::string>("vio_link", "");
     // Optional: refuse to publish under a calibration measured on another rig.
     calib_dir_ = declare_parameter<std::string>("calib_dir", "");
 
@@ -192,6 +209,21 @@ class ArgusCaptureNode : public rclcpp::Node {
     if (!calib_dir_.empty()) check_calibration();
     if (!frame_log_dir_.empty()) open_frame_logs();
     if (!image_log_dir_.empty()) open_image_logs();
+    if (!vio_link_.empty()) {
+      slamrs_link::Options o;
+      o.endpoint = vio_link_;
+      o.name = "argus_capture";
+      o.clock = "monotonic";
+      // Two sets. A frame that waited longer than that is older than the VIO would want
+      // even if it arrived, so it gives way to a new one.
+      o.max_queue = 2 * n_;
+      link_ = std::make_unique<slamrs_link::Sender>(o);
+      if (!link_->valid())
+        throw std::runtime_error("vio_link '" + vio_link_ +
+                                 "': expected tcp:HOST:PORT, unix:/PATH or unix:@NAME");
+      RCLCPP_INFO(get_logger(), "frames go to the VIO at %s, halved to %dx%d; Image messages "
+                  "are not published", vio_link_.c_str(), width_ / 2, height_ / 2);
+    }
 
     // Best-effort sensor-data QoS: high-rate camera streams must never let a slow
     // reliable subscriber back-pressure (and block) the Argus capture thread.
@@ -254,6 +286,12 @@ class ArgusCaptureNode : public rclcpp::Node {
       for (auto& f : image_index_) if (f) f->close();
     }
     for (auto& f : frame_logs_) if (f) f->close();
+    if (link_) {
+      const slamrs_link::Stats st = link_->stats();
+      RCLCPP_INFO(get_logger(), "vio link: %lu frames sent, %lu dropped, %lu connection(s)",
+                  static_cast<unsigned long>(st.sent), static_cast<unsigned long>(st.dropped),
+                  static_cast<unsigned long>(st.connects));
+    }
     for (auto fd : dmabufs_) if (fd != -1) NvBufferDestroy(fd);
     if (egl_display_ != EGL_NO_DISPLAY) eglTerminate(egl_display_);
   }
@@ -852,6 +890,16 @@ class ArgusCaptureNode : public rclcpp::Node {
       // reached disk, frames Argus never delivered never existed. Reporting only at
       // shutdown was useless - the run timer SIGKILLs before the destructor - so this was
       // being inferred from frame counts, which cannot tell the two apart.
+      // The link's state in the same line, for the same reason: a frame the link dropped
+      // was captured and never reached the VIO, and only the sender knows.
+      std::string lk;
+      if (link_) {
+        const slamrs_link::Stats st = link_->stats();
+        lk = std::string("; vio link ") + (st.connected ? "up" : "DOWN") + ", sent " +
+             std::to_string(st.sent) + ", dropped " + std::to_string(st.dropped) +
+             ", q max " + std::to_string(st.max_queued) + "/" + std::to_string(2 * n_);
+        if (st.connects > 1) lk += ", connections " + std::to_string(st.connects);
+      }
       std::string wq;
       if (!wq_.empty()) {
         uint64_t dropped = 0; size_t deepest = 0;
@@ -864,9 +912,9 @@ class ArgusCaptureNode : public rclcpp::Node {
              std::to_string(queue_depth_) + ", dropped " + std::to_string(dropped);
       }
       RCLCPP_INFO(get_logger(), "sets %ld, worst skew %ld us in the last window "
-                  "(limit %d us), over-limit sets %ld total; offsets vs %s:%s%s",
+                  "(limit %d us), over-limit sets %ld total; offsets vs %s:%s%s%s",
                   sets_, worst_skew_us_, max_skew_us_, bad_sets_,
-                  frame_ids_[0].c_str(), offs.c_str(), wq.c_str());
+                  frame_ids_[0].c_str(), offs.c_str(), wq.c_str(), lk.c_str());
       worst_skew_us_ = 0;  // worst per window, not since boot
       last_report_ = now;
     }
@@ -942,7 +990,11 @@ class ArgusCaptureNode : public rclcpp::Node {
           // Gated on image_log_dir_ so the DDS/VO path is untouched, and the skipped frames
           // still get a CSV row with image=0 - that column exists precisely so the record of
           // every trigger edge survives while saying which ones reached disk.
-          if (!image_log_dir_.empty() && (log_start_ns == 0 || ft.stamp_ns < log_start_ns))
+          //
+          // The VIO link waits out the same transient: a live VIO then starts on the set a
+          // log of the same run starts on, and never on a set from cameras still starting.
+          if ((!image_log_dir_.empty() || link_) &&
+              (log_start_ns == 0 || ft.stamp_ns < log_start_ns))
             send = false;
           publish_meta(i, ft, send && publish_y(i, ft.stamp_ns));
           if (first[i]) {
@@ -954,6 +1006,9 @@ class ArgusCaptureNode : public rclcpp::Node {
                 RCLCPP_INFO(get_logger(), "all %zu cameras streaming - image log opens in %d ms "
                             "(warmup; the frame CSVs record the skipped edges with image=0)",
                             n_, log_warmup_ms_);
+              else if (link_)
+                RCLCPP_INFO(get_logger(), "all %zu cameras streaming - frames go to the VIO in "
+                            "%d ms (warmup)", n_, log_warmup_ms_);
             }
           }
           if (!logging_announced && !image_log_dir_.empty() && send) {
@@ -1005,6 +1060,11 @@ class ArgusCaptureNode : public rclcpp::Node {
     const uint32_t pitch = params.pitch[0];
     const uint8_t* src = static_cast<const uint8_t*>(mapped);
 
+    // VIO LINK: halve from the mapped buffer into the sender's queue. See vio_link.
+    if (link_)
+      link_->frame_halved(static_cast<unsigned>(i), static_cast<int64_t>(t_ns), src, pitch,
+                          static_cast<uint32_t>(width_), static_cast<uint32_t>(height_));
+
     // LOG PATH: no Image message, no allocation - see acquire_buffer().
     //
     // DEPTH IS ABOUT SETS, NOT THROUGHPUT. Depth 8 (12.7 MB) gave 93.1% complete 4-camera
@@ -1031,6 +1091,10 @@ class ArgusCaptureNode : public rclcpp::Node {
       }
       wq_cv_[i].notify_one();
       return true;                 // deliberately NOT published: see image_log_dir_
+    }
+    if (link_) {                   // the VIO has the frame; nobody needs the Image message
+      NvBufferMemUnMap(dmabufs_[i], 0, &mapped);
+      return true;
     }
 
     // DDS path, unchanged: here the message IS the product, so it is built as before.
@@ -1068,7 +1132,8 @@ class ArgusCaptureNode : public rclcpp::Node {
   size_t n_;
   std::vector<rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr> pubs_;
   std::vector<rclcpp::Publisher<bev_camera::msg::FrameMeta>::SharedPtr> meta_pubs_;
-  std::string frame_log_dir_, image_log_dir_;
+  std::string frame_log_dir_, image_log_dir_, vio_link_;
+  std::unique_ptr<slamrs_link::Sender> link_;
   std::vector<std::unique_ptr<std::ofstream>> frame_logs_;
   std::vector<std::unique_ptr<std::ofstream>> image_index_;
   std::vector<int> image_fds_;
